@@ -1,1 +1,336 @@
+const API_URL = `http://${window.location.hostname}:3000/api`;
+let charts = {};
+let variablesList = {};
+let activeIntervals = []; 
 
+// Configuration globale du design de Chart.js pour le Dark Mode
+Chart.defaults.color = '#94a3b8';
+Chart.defaults.scale.grid.color = '#334155';
+Chart.defaults.font.family = "'Inter', sans-serif";
+
+function getAuthHeaders() {
+    const token = localStorage.getItem('token');
+    return {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`
+    };
+}
+
+function checkAuthError(res) {
+    if (res.status === 401 || res.status === 403) {
+        logout();
+        throw new Error("Accès refusé");
+    }
+    return res;
+}
+
+document.getElementById('loginForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const identifiant = document.getElementById('login_id').value;
+    const mot_de_passe = document.getElementById('login_pwd').value;
+
+    try {
+        const res = await fetch(`${API_URL}/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ identifiant, mot_de_passe })
+        });
+
+        if (res.ok) {
+            const data = await res.json();
+            localStorage.setItem('token', data.token);
+            localStorage.setItem('role', data.role);
+            document.getElementById('loginError').classList.add('d-none');
+            configureUI();
+            loadVariables();
+        } else {
+            document.getElementById('loginError').classList.remove('d-none');
+        }
+    } catch (err) { console.error(err); }
+});
+
+function logout() {
+    localStorage.removeItem('token');
+    localStorage.removeItem('role');
+    document.getElementById('appSection').classList.add('d-none');
+    document.getElementById('loginSection').classList.remove('d-none');
+    activeIntervals.forEach(clearInterval);
+    activeIntervals = [];
+}
+document.getElementById('btnLogout').addEventListener('click', logout);
+
+function configureUI() {
+    const token = localStorage.getItem('token');
+    if (!token) return;
+    const role = localStorage.getItem('role');
+    
+    document.getElementById('loginSection').classList.add('d-none');
+    document.getElementById('appSection').classList.remove('d-none');
+    
+    const badge = document.getElementById('userRoleBadge');
+    badge.textContent = role;
+    badge.className = 'text-uppercase fw-bold ' + 
+        (role === 'admin' ? 'text-info' : role === 'operateur' ? 'text-primary' : 'text-success');
+
+    document.getElementById('adminCard').classList.add('d-none');
+    document.getElementById('addVariableCard').classList.add('d-none');
+    document.getElementById('exportCard').classList.add('d-none');
+
+    if (role === 'admin') {
+        document.getElementById('adminCard').classList.remove('d-none');
+        document.getElementById('addVariableCard').classList.remove('d-none');
+        document.getElementById('exportCard').classList.remove('d-none');
+    } else if (role === 'operateur') {
+        document.getElementById('addVariableCard').classList.remove('d-none');
+        document.getElementById('exportCard').classList.remove('d-none');
+    } else if (role === 'maintenance') {
+        document.getElementById('exportCard').classList.remove('d-none');
+    }
+}
+
+document.getElementById('createUserForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const payload = {
+        identifiant: document.getElementById('new_user_id').value,
+        mot_de_passe: document.getElementById('new_user_pwd').value,
+        role: document.getElementById('new_user_role').value
+    };
+
+    const res = await fetch(`${API_URL}/users`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify(payload)
+    });
+    
+    checkAuthError(res);
+    if(res.ok) {
+        alert("Utilisateur créé avec succès !");
+        document.getElementById('createUserForm').reset();
+    } else {
+        alert("Erreur lors de la création.");
+    }
+});
+
+document.getElementById('addVariableForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const payload = {
+        nom: document.getElementById('nom').value,
+        ip_automate: document.getElementById('ip').value,
+        registre: document.getElementById('registre').value,
+        frequence_ms: document.getElementById('freq').value,
+        seuil_min: document.getElementById('seuil_min').value,
+        seuil_max: document.getElementById('seuil_max').value
+    };
+
+    const res = await fetch(`${API_URL}/variables`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify(payload)
+    });
+    
+    checkAuthError(res);
+    document.getElementById('addVariableForm').reset();
+    loadVariables();
+});
+
+// Modification directe des seuils Min/Max
+window.updateSeuils = async (id) => {
+    const seuil_min = parseFloat(document.getElementById(`min-${id}`).value);
+    const seuil_max = parseFloat(document.getElementById(`max-${id}`).value);
+
+    if (isNaN(seuil_min) || isNaN(seuil_max)) return alert("Valeurs de seuils invalides.");
+
+    const res = await fetch(`${API_URL}/variables/${id}`, {
+        method: 'PUT',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ seuil_min, seuil_max })
+    });
+
+    checkAuthError(res);
+    if (res.ok) {
+        variablesList[id].seuil_min = seuil_min;
+        variablesList[id].seuil_max = seuil_max;
+        updateChart(id);
+    }
+};
+
+// Suppression d'une variable
+window.deleteVariable = async (id) => {
+    if (!confirm("Supprimer cette variable et son historique ?")) return;
+
+    const res = await fetch(`${API_URL}/variables/${id}`, {
+        method: 'DELETE',
+        headers: getAuthHeaders()
+    });
+
+    checkAuthError(res);
+    if (res.ok) {
+        loadVariables();
+    }
+};
+
+async function loadVariables() {
+    activeIntervals.forEach(clearInterval);
+    activeIntervals = [];
+
+    const res = await fetch(`${API_URL}/variables`, { headers: getAuthHeaders() });
+    checkAuthError(res);
+    const variables = await res.json();
+    
+    const role = localStorage.getItem('role');
+    const canEdit = (role === 'admin' || role === 'operateur');
+
+    const container = document.getElementById('chartsContainer');
+    const exportSelect = document.getElementById('exportVariable'); 
+    
+    container.innerHTML = '';
+    exportSelect.innerHTML = '<option value="">Choisir la variable...</option>'; 
+    variablesList = {};
+    
+    variables.forEach(v => {
+        variablesList[v.id] = v; 
+        exportSelect.innerHTML += `<option value="${v.id}">${v.nom}</option>`;
+        
+        const controlsHtml = canEdit ? `
+            <div class="d-flex align-items-center gap-1">
+                <span class="text-muted small">Min</span>
+                <input type="number" id="min-${v.id}" value="${v.seuil_min}" class="form-control form-control-sm text-center" style="width: 72px;">
+                <span class="text-muted small">Max</span>
+                <input type="number" id="max-${v.id}" value="${v.seuil_max}" class="form-control form-control-sm text-center" style="width: 72px;">
+                <button class="btn btn-sm btn-outline-success" title="Enregistrer les seuils" onclick="updateSeuils(${v.id})"><i class="bi bi-check-lg"></i></button>
+                <button class="btn btn-sm btn-outline-danger" title="Supprimer la variable" onclick="deleteVariable(${v.id})"><i class="bi bi-trash"></i></button>
+            </div>
+        ` : `
+            <div>
+                <span class="badge bg-dark border border-secondary text-light me-1">Min: ${v.seuil_min}</span>
+                <span class="badge bg-dark border border-secondary text-light">Max: ${v.seuil_max}</span>
+            </div>
+        `;
+
+        const div = document.createElement('div');
+        div.className = 'col-xl-6 mb-4';
+        div.innerHTML = `
+            <div class="card h-100" id="card-${v.id}">
+                <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2" id="header-${v.id}">
+                    <span class="text-light"><i class="bi bi-broadcast text-primary me-2"></i>${v.nom} <span class="text-muted small ms-2">IP: ${v.ip_automate} | Reg: ${v.registre}</span></span>
+                    ${controlsHtml}
+                </div>
+                <div class="card-body">
+                    <canvas id="chart-${v.id}"></canvas>
+                </div>
+            </div>
+        `;
+        container.appendChild(div);
+        
+        const ctx = document.getElementById(`chart-${v.id}`).getContext('2d');
+        
+        charts[v.id] = new Chart(ctx, {
+            type: 'line',
+            data: { labels: [], datasets: [
+                { 
+                    label: 'Mesure', data: [], borderColor: '#0ea5e9', backgroundColor: 'rgba(14, 165, 233, 0.1)', 
+                    borderWidth: 2, fill: true, tension: 0.4, pointRadius: 0, pointHitRadius: 10
+                },
+                { 
+                    label: 'Prédiction IA', data: [], borderColor: '#f97316', 
+                    borderWidth: 2, borderDash: [5, 5], tension: 0.4, pointRadius: 0
+                },
+                { 
+                    label: 'Alarme Haute', data: [], borderColor: '#ef4444', 
+                    borderWidth: 1, borderDash: [4, 4], pointRadius: 0 
+                },
+                { 
+                    label: 'Alarme Basse', data: [], borderColor: '#8b5cf6', 
+                    borderWidth: 1, borderDash: [4, 4], pointRadius: 0 
+                }
+            ]}, 
+            options: { 
+                animation: false,
+                plugins: { legend: { labels: { usePointStyle: true, boxWidth: 8 } } },
+                scales: { y: { beginAtZero: false } }
+            }
+        });
+        
+        updateChart(v.id);
+        const interval = setInterval(() => updateChart(v.id), parseInt(v.frequence_ms));
+        activeIntervals.push(interval);
+    });
+}
+
+async function updateChart(variableId) {
+    try {
+        const [resMesures, resPreds] = await Promise.all([
+            fetch(`${API_URL}/mesures/${variableId}`, { headers: getAuthHeaders() }),
+            fetch(`${API_URL}/predictions/${variableId}`, { headers: getAuthHeaders() })
+        ]);
+        
+        checkAuthError(resMesures); checkAuthError(resPreds);
+
+        const mesures = await resMesures.json();
+        const preds = await resPreds.json();
+        const seuilMax = variablesList[variableId].seuil_max;
+        const seuilMin = variablesList[variableId].seuil_min;
+        
+        if(charts[variableId] && mesures.length > 0) {
+            const labels = mesures.map(m => new Date(m.horodatage).toLocaleTimeString());
+            const dataReelle = mesures.map(m => m.valeur);
+            const dataSeuilMax = mesures.map(() => seuilMax);
+            const dataSeuilMin = mesures.map(() => seuilMin);
+            
+            const dataPreds = Array(mesures.length - 1).fill(null); 
+            dataPreds.push(mesures[mesures.length - 1].valeur); 
+            
+            preds.forEach(p => {
+                labels.push("Futur");
+                dataPreds.push(p.valeur_predite);
+                dataSeuilMax.push(seuilMax); dataSeuilMin.push(seuilMin);
+            });
+
+            charts[variableId].data.labels = labels;
+            charts[variableId].data.datasets[0].data = dataReelle;
+            charts[variableId].data.datasets[1].data = dataPreds;
+            charts[variableId].data.datasets[2].data = dataSeuilMax;
+            charts[variableId].data.datasets[3].data = dataSeuilMin;
+            charts[variableId].update();
+
+            const derniereValeur = dataReelle[dataReelle.length - 1];
+            const card = document.getElementById(`card-${variableId}`);
+            const header = document.getElementById(`header-${variableId}`);
+            
+            if (derniereValeur >= seuilMax || derniereValeur <= seuilMin) {
+                card.style.borderColor = '#ef4444';
+                card.style.boxShadow = '0 0 15px rgba(239, 68, 68, 0.4)';
+                header.classList.add('text-danger');
+            } else {
+                card.style.borderColor = '#334155';
+                card.style.boxShadow = '0 4px 6px -1px rgba(0,0,0,0.2)';
+                header.classList.remove('text-danger');
+            }
+        }
+    } catch(err) { }
+}
+
+window.exportData = async () => {
+    const variableId = document.getElementById('exportVariable').value;
+    const start = document.getElementById('exportStart').value;
+    const end = document.getElementById('exportEnd').value;
+    
+    if(!variableId || !start || !end) return alert("Veuillez remplir tous les champs d'export.");
+    
+    const res = await fetch(`${API_URL}/export/${variableId}?dateDebut=${start}&dateFin=${end}`, { headers: getAuthHeaders() });
+    checkAuthError(res);
+    
+    const blob = await res.blob();
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = "export_historique.csv";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+};
+
+if (localStorage.getItem('token')) {
+    configureUI();
+    loadVariables();
+}
